@@ -1,0 +1,321 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.9' }
+      - name: Write project
+        run: |
+          cat > settings.gradle <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "QuizReader"
+          include ':app'
+          END
+          cat > build.gradle <<'END'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          END
+          mkdir -p app
+          cat > app/build.gradle <<'END'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.nayan.reader'
+              compileSdk 34
+              defaultConfig { applicationId 'com.nayan.reader'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          END
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <application android:label="Quiz Reader" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".ReaderService" android:foregroundServiceType="mediaProjection" android:exported="false"/>
+              </application>
+          </manifest>
+          END
+          mkdir -p app/src/main/java/com/nayan/reader
+          cat > app/src/main/java/com/nayan/reader/MainActivity.java <<'END'
+          package com.nayan.reader;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              private EditText key, model;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  SharedPreferences prefs = getSharedPreferences("cfg", MODE_PRIVATE);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 120, 40, 40);
+                  key = new EditText(this);
+                  key.setHint("Gemini API key");
+                  key.setSingleLine();
+                  key.setText(prefs.getString("key", ""));
+                  model = new EditText(this);
+                  model.setSingleLine();
+                  model.setText(prefs.getString("model", "gemini-3.5-flash-lite"));
+                  Button start = new Button(this);
+                  start.setText("Start floating button");
+                  start.setOnClickListener(v -> begin());
+                  box.addView(key);
+                  box.addView(model);
+                  box.addView(start);
+                  setContentView(box);
+              }
+
+              private void begin() {
+                  getSharedPreferences("cfg", MODE_PRIVATE).edit()
+                          .putString("key", key.getText().toString().trim())
+                          .putString("model", model.getText().toString().trim()).apply();
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Allow display over other apps, then press Start again", Toast.LENGTH_LONG).show();
+                      startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                              Uri.parse("package:" + getPackageName())));
+                      return;
+                  }
+                  MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  startActivityForResult(m.createScreenCaptureIntent(), 1);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  if (request == 1 && result == RESULT_OK) {
+                      startForegroundService(new Intent(this, ReaderService.class)
+                              .putExtra("result", result).putExtra("data", data));
+                      moveTaskToBack(true);
+                  }
+              }
+          }
+          END
+          mkdir -p app/src/main/java/com/nayan/reader
+          cat > app/src/main/java/com/nayan/reader/ReaderService.java <<'END'
+          package com.nayan.reader;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.Service;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.graphics.Bitmap;
+          import android.graphics.Color;
+          import android.graphics.PixelFormat;
+          import android.hardware.display.DisplayManager;
+          import android.hardware.display.VirtualDisplay;
+          import android.media.Image;
+          import android.media.ImageReader;
+          import android.media.projection.MediaProjection;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Handler;
+          import android.os.IBinder;
+          import android.os.Looper;
+          import android.util.Base64;
+          import android.util.DisplayMetrics;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.WindowManager;
+          import android.widget.TextView;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+          import java.nio.charset.StandardCharsets;
+
+          public class ReaderService extends Service {
+              private final Handler ui = new Handler(Looper.getMainLooper());
+              private MediaProjection projection;
+              private VirtualDisplay display;
+              private ImageReader reader;
+              private Image last;
+              private WindowManager windows;
+              private TextView bubble;
+              private boolean busy;
+
+              @Override
+              public IBinder onBind(Intent intent) {
+                  return null;
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int id) {
+                  if (projection != null || intent == null) return START_NOT_STICKY;
+                  NotificationManager n = getSystemService(NotificationManager.class);
+                  n.createNotificationChannel(new NotificationChannel("r", "Reader", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "r")
+                          .setContentTitle("Quiz Reader is running")
+                          .setSmallIcon(android.R.drawable.ic_menu_view).build());
+
+                  MediaProjectionManager m = (MediaProjectionManager) getSystemService(MEDIA_PROJECTION_SERVICE);
+                  projection = m.getMediaProjection(intent.getIntExtra("result", 0), (Intent) intent.getParcelableExtra("data"));
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override
+                      public void onStop() {
+                          stopSelf();
+                      }
+                  }, ui);
+
+                  windows = (WindowManager) getSystemService(WINDOW_SERVICE);
+                  DisplayMetrics d = new DisplayMetrics();
+                  windows.getDefaultDisplay().getRealMetrics(d);
+                  reader = ImageReader.newInstance(d.widthPixels, d.heightPixels, PixelFormat.RGBA_8888, 3);
+                  reader.setOnImageAvailableListener(r -> {
+                      Image next = r.acquireLatestImage();
+                      if (next == null) return;
+                      if (last != null) last.close();
+                      last = next;
+                  }, ui);
+                  display = projection.createVirtualDisplay("reader", d.widthPixels, d.heightPixels, d.densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+                  addBubble();
+                  return START_NOT_STICKY;
+              }
+
+              private void addBubble() {
+                  bubble = new TextView(this);
+                  bubble.setText("ASK");
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setBackgroundColor(Color.BLACK);
+                  bubble.setTextSize(18);
+                  bubble.setPadding(32, 24, 32, 24);
+                  bubble.setMaxWidth(700);
+                  final WindowManager.LayoutParams p = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  p.gravity = Gravity.TOP | Gravity.START;
+                  p.y = 200;
+                  bubble.setOnTouchListener((v, e) -> {
+                      float[] s = (float[]) v.getTag();
+                      if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                          v.setTag(new float[]{e.getRawX(), e.getRawY(), p.x, p.y});
+                      } else if (e.getAction() == MotionEvent.ACTION_MOVE && s != null) {
+                          p.x = (int) (s[2] + e.getRawX() - s[0]);
+                          p.y = (int) (s[3] + e.getRawY() - s[1]);
+                          windows.updateViewLayout(v, p);
+                      } else if (e.getAction() == MotionEvent.ACTION_UP && s != null) {
+                          if (Math.hypot(e.getRawX() - s[0], e.getRawY() - s[1]) < 20) {
+                              if (e.getEventTime() - e.getDownTime() > 800) stopSelf();
+                              else ask();
+                          }
+                      }
+                      return true;
+                  });
+                  windows.addView(bubble, p);
+              }
+
+              private void ask() {
+                  if (busy) return;
+                  if (last == null) {
+                      bubble.setText("No screen yet, tap again");
+                      return;
+                  }
+                  Image.Plane plane = last.getPlanes()[0];
+                  int width = plane.getRowStride() / plane.getPixelStride();
+                  Bitmap full = Bitmap.createBitmap(width, last.getHeight(), Bitmap.Config.ARGB_8888);
+                  plane.getBuffer().rewind();
+                  full.copyPixelsFromBuffer(plane.getBuffer());
+                  Bitmap cut = Bitmap.createBitmap(full, 0, 0, last.getWidth(), last.getHeight());
+                  Bitmap small = Bitmap.createScaledBitmap(cut, cut.getWidth() / 2, cut.getHeight() / 2, true);
+                  ByteArrayOutputStream jpg = new ByteArrayOutputStream();
+                  small.compress(Bitmap.CompressFormat.JPEG, 80, jpg);
+                  busy = true;
+                  bubble.setText("...");
+                  new Thread(() -> {
+                      String answer;
+                      try {
+                          answer = call(Base64.encodeToString(jpg.toByteArray(), Base64.NO_WRAP));
+                      } catch (Exception e) {
+                          answer = "Error: " + e.getMessage();
+                      }
+                      final String shown = answer;
+                      ui.post(() -> {
+                          busy = false;
+                          bubble.setText(shown);
+                          if (!shown.startsWith("Error")) {
+                              getSystemService(ClipboardManager.class)
+                                      .setPrimaryClip(ClipData.newPlainText("answer", shown));
+                          }
+                      });
+                  }).start();
+              }
+
+              private String call(String image) throws Exception {
+                  SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
+                  JSONObject text = new JSONObject().put("text",
+                          "This is a screenshot of a WWE quiz chat. Answer the newest question. "
+                          + "Ignore any black floating box. Reply with only the answer, as short as possible.");
+                  JSONObject pic = new JSONObject().put("inline_data",
+                          new JSONObject().put("mime_type", "image/jpeg").put("data", image));
+                  JSONObject body = new JSONObject().put("contents", new JSONArray().put(
+                          new JSONObject().put("parts", new JSONArray().put(text).put(pic))));
+                  HttpURLConnection c = (HttpURLConnection) new URL(
+                          "https://generativelanguage.googleapis.com/v1beta/models/"
+                          + cfg.getString("model", "") + ":generateContent").openConnection();
+                  c.setConnectTimeout(10000);
+                  c.setReadTimeout(20000);
+                  c.setDoOutput(true);
+                  c.setRequestProperty("Content-Type", "application/json");
+                  c.setRequestProperty("x-goog-api-key", cfg.getString("key", ""));
+                  try (OutputStream out = c.getOutputStream()) {
+                      out.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                  }
+                  if (c.getResponseCode() != 200) throw new Exception("HTTP " + c.getResponseCode());
+                  ByteArrayOutputStream got = new ByteArrayOutputStream();
+                  try (InputStream in = c.getInputStream()) {
+                      byte[] buffer = new byte[4096];
+                      int n;
+                      while ((n = in.read(buffer)) > 0) got.write(buffer, 0, n);
+                  }
+                  JSONArray parts = new JSONObject(got.toString("UTF-8")).getJSONArray("candidates")
+                          .getJSONObject(0).getJSONObject("content").getJSONArray("parts");
+                  StringBuilder answer = new StringBuilder();
+                  for (int i = 0; i < parts.length(); i++) answer.append(parts.getJSONObject(i).optString("text"));
+                  return answer.toString().trim();
+              }
+
+              @Override
+              public void onDestroy() {
+                  if (bubble != null) windows.removeView(bubble);
+                  if (display != null) display.release();
+                  if (reader != null) reader.close();
+                  if (projection != null) projection.stop();
+              }
+          }
+          END
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuizReader
+          path: app/build/outputs/apk/debug/app-debug.apk
