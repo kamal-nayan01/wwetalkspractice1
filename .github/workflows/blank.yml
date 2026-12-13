@@ -25,7 +25,7 @@ jobs:
           android {
               namespace 'com.nayan.reader'
               compileSdk 34
-              defaultConfig { applicationId 'com.nayan.reader'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+              defaultConfig { applicationId 'com.nayan.reader'; minSdk 26; targetSdk 34; versionCode 2; versionName '2.0' }
           }
           END
           mkdir -p app/src/main
@@ -78,7 +78,7 @@ jobs:
                   key.setText(prefs.getString("key", ""));
                   model = new EditText(this);
                   model.setSingleLine();
-                  model.setText(prefs.getString("model", "gemini-3.5-flash-lite"));
+                  model.setText(prefs.getString("model", "gemini-3.8-flash"));
                   Button start = new Button(this);
                   start.setText("Start floating button");
                   start.setOnClickListener(v -> begin());
@@ -141,7 +141,9 @@ jobs:
           import android.view.Gravity;
           import android.view.MotionEvent;
           import android.view.WindowManager;
+          import android.widget.LinearLayout;
           import android.widget.TextView;
+          import android.widget.Toast;
 
           import org.json.JSONArray;
           import org.json.JSONObject;
@@ -161,6 +163,8 @@ jobs:
               private Image last;
               private WindowManager windows;
               private TextView bubble;
+              private LinearLayout panel;
+              private String latest = "";
               private boolean busy;
 
               @Override
@@ -223,7 +227,7 @@ jobs:
                       } else if (e.getAction() == MotionEvent.ACTION_MOVE && s != null) {
                           p.x = (int) (s[2] + e.getRawX() - s[0]);
                           p.y = (int) (s[3] + e.getRawY() - s[1]);
-                          windows.updateViewLayout(v, p);
+                          windows.updateViewLayout(panel, p);
                       } else if (e.getAction() == MotionEvent.ACTION_UP && s != null) {
                           if (Math.hypot(e.getRawX() - s[0], e.getRawY() - s[1]) < 20) {
                               if (e.getEventTime() - e.getDownTime() > 800) stopSelf();
@@ -232,7 +236,24 @@ jobs:
                       }
                       return true;
                   });
-                  windows.addView(bubble, p);
+                  TextView copy = new TextView(this);
+                  copy.setText("COPY");
+                  copy.setTextColor(Color.BLACK);
+                  copy.setBackgroundColor(Color.WHITE);
+                  copy.setTextSize(18);
+                  copy.setPadding(32, 24, 32, 24);
+                  copy.setOnClickListener(v -> copyAnswer());
+                  panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.addView(bubble);
+                  panel.addView(copy);
+                  windows.addView(panel, p);
+              }
+
+              private void copyAnswer() {
+                  if (latest.isEmpty()) return;
+                  getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("answer", latest));
+                  Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show();
               }
 
               private void ask() {
@@ -247,10 +268,10 @@ jobs:
                   plane.getBuffer().rewind();
                   full.copyPixelsFromBuffer(plane.getBuffer());
                   Bitmap cut = Bitmap.createBitmap(full, 0, 0, last.getWidth(), last.getHeight());
-                  Bitmap small = Bitmap.createScaledBitmap(cut, cut.getWidth() / 2, cut.getHeight() / 2, true);
                   ByteArrayOutputStream jpg = new ByteArrayOutputStream();
-                  small.compress(Bitmap.CompressFormat.JPEG, 80, jpg);
+                  cut.compress(Bitmap.CompressFormat.JPEG, 85, jpg);
                   busy = true;
+                  latest = "";
                   bubble.setText("...");
                   new Thread(() -> {
                       String answer;
@@ -264,22 +285,33 @@ jobs:
                           busy = false;
                           bubble.setText(shown);
                           if (!shown.startsWith("Error")) {
-                              getSystemService(ClipboardManager.class)
-                                      .setPrimaryClip(ClipData.newPlainText("answer", shown));
+                              latest = shown.replace("(no search)", "").trim();
+                              copyAnswer();
                           }
                       });
                   }).start();
               }
 
               private String call(String image) throws Exception {
+                  try {
+                      return request(image, true);
+                  } catch (Exception e) {
+                      return request(image, false) + " (no search)";
+                  }
+              }
+
+              private String request(String image, boolean search) throws Exception {
                   SharedPreferences cfg = getSharedPreferences("cfg", MODE_PRIVATE);
                   JSONObject text = new JSONObject().put("text",
-                          "This is a screenshot of a WWE quiz chat. Answer the newest question. "
-                          + "Ignore any black floating box. Reply with only the answer, as short as possible.");
+                          "This is a screenshot of a WWE quiz chat. Read the newest question at the bottom carefully, "
+                          + "including any picture. Ignore the floating ASK and COPY boxes. Today is "
+                          + java.time.LocalDate.now() + ". For WWE facts, especially recent events, check by searching. "
+                          + "Reply with only the answer, as short as possible. If you are not sure, end with a question mark.");
                   JSONObject pic = new JSONObject().put("inline_data",
                           new JSONObject().put("mime_type", "image/jpeg").put("data", image));
                   JSONObject body = new JSONObject().put("contents", new JSONArray().put(
                           new JSONObject().put("parts", new JSONArray().put(text).put(pic))));
+                  if (search) body.put("tools", new JSONArray().put(new JSONObject().put("google_search", new JSONObject())));
                   HttpURLConnection c = (HttpURLConnection) new URL(
                           "https://generativelanguage.googleapis.com/v1beta/models/"
                           + cfg.getString("model", "") + ":generateContent").openConnection();
@@ -307,7 +339,7 @@ jobs:
 
               @Override
               public void onDestroy() {
-                  if (bubble != null) windows.removeView(bubble);
+                  if (panel != null) windows.removeView(panel);
                   if (display != null) display.release();
                   if (reader != null) reader.close();
                   if (projection != null) projection.stop();
@@ -319,3 +351,4 @@ jobs:
         with:
           name: QuizReader
           path: app/build/outputs/apk/debug/app-debug.apk
+          
